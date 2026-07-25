@@ -140,6 +140,18 @@
     const p1 = hexToRgb(c1), p2 = hexToRgb(c2);
     return `rgb(${Math.round(lerp(p1.r,p2.r,t))},${Math.round(lerp(p1.g,p2.g,t))},${Math.round(lerp(p1.b,p2.b,t))})`;
   }
+  function wrapText(text, maxWidth){
+    const words = text.split(' ');
+    const lines = [];
+    let cur = '';
+    for(const w of words){
+      const test = cur ? cur+' '+w : w;
+      if(ctx.measureText(test).width > maxWidth && cur){ lines.push(cur); cur = w; }
+      else cur = test;
+    }
+    if(cur) lines.push(cur);
+    return lines;
+  }
   function roundRect(x, y, w, h, r){
     ctx.beginPath();
     ctx.moveTo(x+r, y);
@@ -169,6 +181,8 @@
   let splats = [], seals = [], particles = [], trail = [], powerups = [];
   let uiButtons = [];
   let toastText = '', toastTimer = 0;
+  let pickupToastText = '', pickupToastTimer = 0, pickupToastColor = COL_TEAL;
+  function showPickupToast(text, color){ pickupToastText = text; pickupToastTimer = 2.0; pickupToastColor = color || COL_TEAL; }
 
   const ANGLE_HIT_WIDTH = 0.11;
   const RADIUS_BAND_FACTOR = 0.10;
@@ -181,9 +195,17 @@
   const DOUBLE_DURATION = 7;
   const MAGNET_ANGLE_BONUS = 1.7;
   const MAGNET_RADIUS_BONUS = 1.6;
+  const FRENZY_INTERVAL_LAPS = 8;
+  const FRENZY_DURATION = 6;
+  const CHASER_SPEED = 0.32;
+  const SHIELD_GRACE = 0.3;
+  const JUMP_WARN_TIME = 0.4;
 
   /* power-up + near-miss run state */
   let shieldActive = false, shieldTimer = 0, magnetTimer = 0, doubleTimer = 0;
+  let invulnTimer = 0;
+  let frenzyActive = false, frenzyTimer = 0, lastFrenzyLap = 0;
+  let splatSpawnTimer = 2.2;
 
   function loadHighScore(){ try{ return parseInt(localStorage.getItem('sumiwhirl_highscore') || '0', 10) || 0; }catch(e){ return 0; } }
   function saveHighScore(v){ try{ localStorage.setItem('sumiwhirl_highscore', String(v)); }catch(e){} }
@@ -252,6 +274,12 @@
   }
   function playDive(){ playSweep(300, 560, 0.16, 0.1); }
   function playSwingOut(){ playSweep(520, 260, 0.2, 0.09); }
+  function playFrenzyStart(){
+    beep(523, 0.12, 'triangle', 0.16, 0);
+    beep(659, 0.12, 'triangle', 0.16, 0.09);
+    beep(784, 0.12, 'triangle', 0.16, 0.18);
+    beep(1047, 0.22, 'triangle', 0.18, 0.27);
+  }
   function vibrate(pattern){ try{ if(navigator.vibrate) navigator.vibrate(pattern); }catch(e){} }
 
   /* ---------- daily streak ---------- */
@@ -310,18 +338,52 @@
     shake = 0; gameOverTimer = 0; newRecord = false; flashAlpha = 0;
     shieldActive = false; shieldTimer = 0; magnetTimer = 0; doubleTimer = 0;
     prevHolding = false; dangerLevel = 0; dangerFlash = 0;
+    frenzyActive = false; frenzyTimer = 0; lastFrenzyLap = 0;
+    pickupToastTimer = 0;
+    invulnTimer = 0;
+    splatSpawnTimer = rand(1.6, 2.6);
   }
   function startGame(){ resetGame(); state = 'PLAYING'; }
 
+  /* ---------- obstacle types (7 total) ----------
+     static  : stationary, small organic wobble (baseline hazard)
+     drifter : continuously orbits the ring on its own, either direction (comet trail)
+     pulser  : hit-zone breathes wider/narrower over time (danger pulses with its glow)
+     chaser  : slowly rotates to track the orb's current angle, capped well below orb speed
+     jumper  : periodically swaps between outer/inner ring, flickers as a warning first
+     phantom : cycles between solid (dangerous) and translucent (harmless)
+     twin    : spawns as a linked pair, 180° apart, moving in lockstep
+  */
+  const SPLAT_NAMES = {
+    static: 'Sabit Leke / Static Splat',
+    drifter: 'Kayan Leke / Drifting Splat',
+    pulser: 'Nabız Leke / Pulsing Splat',
+    chaser: 'Takip Eden Leke / Chasing Splat',
+    jumper: 'Sıçrayan Leke / Jumping Splat',
+    phantom: 'Hayalet Leke / Phantom Splat',
+    twin: 'İkiz Leke / Twin Splat'
+  };
+  function pickSplatType(currentLap){
+    const options = [{ type:'static', w:3 }];
+    if(currentLap >= 3) options.push({ type:'twin', w:1.5 });
+    if(currentLap >= 4) options.push({ type:'drifter', w:2 });
+    if(currentLap >= 6) options.push({ type:'jumper', w:1.5 });
+    if(currentLap >= 7) options.push({ type:'pulser', w:2 });
+    if(currentLap >= 9) options.push({ type:'phantom', w:1.3 });
+    if(currentLap >= 11) options.push({ type:'chaser', w:1.2 });
+    const total = options.reduce((s,o) => s+o.w, 0);
+    let r = Math.random()*total;
+    for(const o of options){ if(r < o.w) return o.type; r -= o.w; }
+    return 'static';
+  }
+
   /* ---------- spawning ---------- */
-  function spawnSplat(){
-    const zone = Math.random() < 0.5 ? 'outer' : 'inner';
-    const angle = normAngle(orbAngleNorm + rand(0.28, 0.85) * TAU);
+  function createSplatEntity(type, zone, angle){
     const spikes = 8 + Math.floor(Math.random()*3);
     const spikeData = [];
     for(let i = 0; i < spikes*2; i++){ spikeData.push(i % 2 === 0 ? rand(0.55,1.05) : rand(0.18,0.4)); }
-    splats.push({
-      zone, angle, spikeData,
+    return {
+      type, zone, angle, spikeData,
       size: baseRadius * rand(0.045, 0.065),
       expireAbs: orbAngleTotal + SPLAT_LIFESPAN_LAPS * TAU,
       rot: rand(0, TAU),
@@ -329,12 +391,48 @@
       lastNearMissLap: -1,
       driftAmp: rand(0.03, 0.07),
       driftSpeed: rand(0.6, 1.3),
-      driftPhase: rand(0, TAU)
-    });
+      driftPhase: rand(0, TAU),
+      moveSpeed: (Math.random() < 0.5 ? -1 : 1) * rand(0.18, 0.34),
+      spawnTime: time,
+      pulseSpeed: rand(1.2, 2.0),
+      pulsePhase: rand(0, TAU),
+      jumpTimer: rand(2.2, 3.6),
+      jumpWarn: false,
+      phantomSpeed: rand(0.8, 1.4),
+      phantomPhase: rand(0, TAU)
+    };
+  }
+  function spawnSplat(){
+    const type = pickSplatType(lap);
+    const zone = Math.random() < 0.5 ? 'outer' : 'inner';
+    const angle = normAngle(orbAngleNorm + rand(0.28, 0.85) * TAU);
+    const s1 = createSplatEntity(type, zone, angle);
+    splats.push(s1);
+    if(type === 'twin'){
+      const s2 = createSplatEntity(type, zone, normAngle(angle + Math.PI));
+      s2.driftAmp = s1.driftAmp; s2.driftSpeed = s1.driftSpeed; s2.driftPhase = s1.driftPhase;
+      s2.moveSpeed = s1.moveSpeed; s2.expireAbs = s1.expireAbs;
+      splats.push(s2);
+    }
+  }
+  function splatBaseAngle(s){
+    if(s.type === 'drifter' || s.type === 'twin') return normAngle(s.angle + s.moveSpeed*(time - s.spawnTime)*0.5);
+    return s.angle;
   }
   function splatAngle(s){
     const amp = s.driftAmp * (1 + Math.min(lap*0.012, 0.6));
-    return normAngle(s.angle + Math.sin(time*s.driftSpeed + s.driftPhase) * amp);
+    return normAngle(splatBaseAngle(s) + Math.sin(time*s.driftSpeed + s.driftPhase) * amp);
+  }
+  function splatPulseFactor(s){ return 0.5 + 0.5*Math.sin(time*s.pulseSpeed + s.pulsePhase); }
+  function splatHitWidthFor(s, globalWidth){
+    if(s.type === 'pulser') return globalWidth * lerp(0.5, 1.8, splatPulseFactor(s));
+    return globalWidth;
+  }
+  function splatVisualScale(s){
+    return s.type === 'pulser' ? lerp(0.75, 1.45, splatPulseFactor(s)) : 1;
+  }
+  function splatPhantomSolidness(s){
+    return s.type === 'phantom' ? (0.5 + 0.5*Math.sin(time*s.phantomSpeed + s.phantomPhase)) : 1;
   }
 
   function spawnPowerup(){
@@ -365,12 +463,11 @@
     });
   }
 
+  /* splats spawn on their own random timer (see update()), independent of laps */
   function spawnLapContent(currentLap){
-    const splatCount = 1 + (currentLap >= 4 ? 1 : 0) + (currentLap >= 9 ? 1 : 0) + (currentLap >= 15 ? 1 : 0);
-    for(let i = 0; i < splatCount; i++) spawnSplat();
     const sealCount = 1 + (Math.random() < 0.55 ? 1 : 0);
     for(let i = 0; i < sealCount; i++) spawnSeal();
-    if(currentLap >= 2 && powerups.length === 0 && Math.random() < 0.22) spawnPowerup();
+    if(currentLap >= 1 && powerups.length < 2 && Math.random() < 0.4) spawnPowerup();
   }
 
   /* ---------- particles ---------- */
@@ -424,6 +521,11 @@
     checkScoreAchievements();
   }
 
+  const POWERUP_DESC = {
+    shield: 'Kalkan! Bir çarpmayı engeller / Shield! Blocks one hit',
+    magnet: 'Mıknatıs! Toplama alanı genişledi / Magnet! Wider pickup range',
+    double: '×2 Puan! Puanlar ikiye katlandı / Double Score active!'
+  };
   function collectPowerup(pu, x, y){
     if(pu.type === 'shield'){ shieldActive = true; shieldTimer = SHIELD_MAX_DURATION; }
     else if(pu.type === 'magnet'){ magnetTimer = MAGNET_DURATION; }
@@ -432,13 +534,29 @@
     playPowerup();
     vibrate([15,30,15]);
     checkAchievement('powerup');
+    showPickupToast(POWERUP_DESC[pu.type], powerupColor(pu.type));
   }
 
   function consumeShield(x, y){
     shieldActive = false; shieldTimer = 0;
+    invulnTimer = SHIELD_GRACE;
     spawnBurst(x, y, COL_TEAL, 30);
     playPowerup();
     vibrate([20]);
+  }
+
+  function startFrenzy(){
+    frenzyActive = true;
+    frenzyTimer = FRENZY_DURATION;
+    for(let i = 0; i < 7; i++) spawnSeal();
+    if(Math.random() < 0.6) spawnPowerup();
+    for(let i = 0; i < 34; i++){
+      const a = Math.random()*TAU, r = rand(innerR, outerR);
+      particles.push({ x:Math.cos(a)*r, y:Math.sin(a)*r, vx:rand(-30,30), vy:rand(-70,-20), life:rand(0.8,1.5), maxLife:1.5, color:COL_GOLD, size:rand(2,4), drag:0.97 });
+    }
+    playFrenzyStart();
+    vibrate([30,40,30,40,60]);
+    showPickupToast('ÇILGINLIK! Lekeler zararsız, bol mühür! / FRENZY! Splats harmless, seals galore!', COL_GOLD);
   }
 
   function triggerGameOver(x, y){
@@ -501,6 +619,7 @@
   function update(dt){
     time += dt;
     if(toastTimer > 0) toastTimer -= dt;
+    if(pickupToastTimer > 0) pickupToastTimer -= dt;
 
     if(achievementTimer > 0) achievementTimer -= dt;
     else if(achievementQueue.length){ currentAchievementToast = achievementQueue.shift(); achievementTimer = 2.6; }
@@ -540,12 +659,25 @@
       playLap();
       if(lap >= 10) checkAchievement('lap10');
       if(lap >= 20) checkAchievement('lap20');
+      if(lap > 0 && lap % FRENZY_INTERVAL_LAPS === 0 && lap !== lastFrenzyLap){
+        lastFrenzyLap = lap;
+        startFrenzy();
+      }
     }
 
+    if(frenzyActive){ frenzyTimer -= dt; if(frenzyTimer <= 0) frenzyActive = false; }
     if(shieldTimer > 0){ shieldTimer = Math.max(0, shieldTimer - dt); if(shieldTimer === 0) shieldActive = false; }
     if(magnetTimer > 0) magnetTimer = Math.max(0, magnetTimer - dt);
     if(doubleTimer > 0) doubleTimer = Math.max(0, doubleTimer - dt);
+    if(invulnTimer > 0) invulnTimer = Math.max(0, invulnTimer - dt);
     if(dangerFlash > 0) dangerFlash = Math.max(0, dangerFlash - dt*1.8);
+
+    splatSpawnTimer -= dt;
+    if(splatSpawnTimer <= 0){
+      spawnSplat();
+      const interval = clamp(3.4 - lap*0.05, 1.1, 3.4);
+      splatSpawnTimer = rand(interval*0.6, interval*1.25);
+    }
 
     const lx = Math.cos(orbAngleNorm) * orbRadius;
     const ly = Math.sin(orbAngleNorm) * orbRadius;
@@ -553,24 +685,42 @@
     trail.push({ x:lx, y:ly });
     if(trail.length > 14) trail.shift();
 
-    const splatHitWidth = ANGLE_HIT_WIDTH * (1 + Math.min(lap*0.01, 0.3));
+    const baseSplatHitWidth = ANGLE_HIT_WIDTH * (1 + Math.min(lap*0.01, 0.3));
     let dangerRaw = 0;
     for(let i = splats.length-1; i >= 0; i--){
       const s = splats[i];
       if(orbAngleTotal > s.expireAbs){ splats.splice(i,1); continue; }
+      if(s.type === 'chaser'){
+        const toOrb = angleDiff(s.angle, orbAngleNorm);
+        const maxStep = CHASER_SPEED * dt;
+        s.angle = normAngle(s.angle + clamp(toOrb, -maxStep, maxStep));
+      }
+      if(s.type === 'jumper'){
+        s.jumpTimer -= dt;
+        s.jumpWarn = s.jumpTimer <= JUMP_WARN_TIME;
+        if(s.jumpTimer <= 0){
+          s.zone = s.zone === 'outer' ? 'inner' : 'outer';
+          s.jumpTimer = rand(2.2, 3.6);
+          s.jumpWarn = false;
+        }
+      }
+      const solidness = splatPhantomSolidness(s);
+      const phantomInactive = s.type === 'phantom' && solidness < 0.5;
       const zoneR = s.zone === 'outer' ? outerR : innerR;
-      const radiusMatch = Math.abs(orbRadius - zoneR) < outerR*RADIUS_BAND_FACTOR;
+      const radiusMatch = !phantomInactive && Math.abs(orbRadius - zoneR) < outerR*RADIUS_BAND_FACTOR;
       const sAngle = splatAngle(s);
+      const hitWidth = splatHitWidthFor(s, baseSplatHitWidth);
       const absDiff = Math.abs(angleDiff(orbAngleNorm, sAngle));
-      if(radiusMatch && absDiff < splatHitWidth){
-        if(shieldActive){ consumeShield(lx, ly); }
+      if(radiusMatch && absDiff < hitWidth){
+        if(frenzyActive || invulnTimer > 0){ /* harmless: frenzy phase or post-shield grace window */ }
+        else if(shieldActive){ consumeShield(lx, ly); }
         else{ triggerGameOver(lx, ly); updateParticles(dt); return; }
       } else if(radiusMatch && absDiff < NEAR_MISS_WIDTH){
         s.closeThisPass = true;
-        dangerRaw = Math.max(dangerRaw, clamp(1 - absDiff/NEAR_MISS_WIDTH, 0, 1));
+        if(!frenzyActive) dangerRaw = Math.max(dangerRaw, clamp(1 - absDiff/NEAR_MISS_WIDTH, 0, 1));
       } else if(s.closeThisPass){
         s.closeThisPass = false;
-        if(s.lastNearMissLap !== lap){ awardNearMiss(lx, ly); s.lastNearMissLap = lap; }
+        if(!frenzyActive && s.lastNearMissLap !== lap){ awardNearMiss(lx, ly); s.lastNearMissLap = lap; }
       }
     }
     dangerLevel = lerp(dangerLevel, dangerRaw, 1 - Math.pow(0.001, dt));
@@ -650,28 +800,64 @@
       let opacity = 1;
       const remain = s.expireAbs - orbAngleTotal;
       if(remain < 0.5*TAU) opacity = clamp(remain/(0.5*TAU), 0, 1);
+      if(frenzyActive) opacity *= 0.32;
+      if(s.type === 'phantom') opacity *= lerp(0.14, 1, splatPhantomSolidness(s));
+      if(s.type === 'jumper' && s.jumpWarn) opacity *= (0.4 + Math.sin(time*22)*0.35 + 0.35);
       const zoneR = s.zone === 'outer' ? outerR : innerR;
       const sAngle = splatAngle(s);
       const x = Math.cos(sAngle)*zoneR, y = Math.sin(sAngle)*zoneR;
+      const scale = splatVisualScale(s);
+
+      if(s.type === 'drifter' && !frenzyActive){
+        const trailA = normAngle(sAngle - Math.sign(s.moveSpeed||1)*0.12);
+        const tx = Math.cos(trailA)*zoneR, ty = Math.sin(trailA)*zoneR;
+        ctx.save();
+        ctx.globalAlpha = opacity*0.25;
+        ctx.strokeStyle = COL_TEAL;
+        ctx.lineWidth = s.size*0.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(tx,ty); ctx.lineTo(x,y); ctx.stroke();
+        ctx.restore();
+      }
+
       ctx.save();
       ctx.translate(x,y);
       ctx.rotate(sAngle + s.rot*0.15);
       ctx.globalAlpha = opacity;
-      ctx.fillStyle = COL_INK;
+      if(s.type === 'pulser' && !frenzyActive){
+        ctx.shadowColor = 'rgba(184,50,39,0.8)';
+        ctx.shadowBlur = 10 + scale*14;
+      } else if(s.type === 'chaser' && !frenzyActive){
+        ctx.shadowColor = 'rgba(184,50,39,0.6)';
+        ctx.shadowBlur = 10;
+      } else if(s.type === 'phantom' && !frenzyActive){
+        ctx.shadowColor = 'rgba(124,92,191,0.8)';
+        ctx.shadowBlur = 12;
+      } else if(s.type === 'jumper' && s.jumpWarn && !frenzyActive){
+        ctx.shadowColor = 'rgba(201,154,60,0.9)';
+        ctx.shadowBlur = 14;
+      }
+      ctx.fillStyle = s.type === 'chaser' ? '#2a1210' : (s.type === 'phantom' ? '#241a33' : (s.type === 'twin' ? '#1a1a2e' : COL_INK));
       ctx.beginPath();
       const n = s.spikeData.length;
       for(let i = 0; i < n; i++){
         const ang = (i/n)*TAU;
-        const rad = s.size * s.spikeData[i];
+        const rad = s.size * s.spikeData[i] * scale;
         const px = Math.cos(ang)*rad, py = Math.sin(ang)*rad;
         if(i === 0) ctx.moveTo(px,py); else ctx.lineTo(px,py);
       }
       ctx.closePath();
       ctx.fill();
+      ctx.shadowBlur = 0;
       ctx.globalAlpha = opacity*0.5;
-      ctx.strokeStyle = 'rgba(150,20,10,0.4)';
+      ctx.strokeStyle = s.type === 'chaser' ? 'rgba(220,40,20,0.55)' : (s.type === 'phantom' ? 'rgba(124,92,191,0.5)' : (s.type === 'twin' ? 'rgba(90,90,220,0.4)' : 'rgba(150,20,10,0.4)'));
       ctx.lineWidth = 1.5;
       ctx.stroke();
+      if(s.type === 'chaser'){
+        ctx.globalAlpha = opacity*0.8;
+        ctx.fillStyle = COL_RED;
+        ctx.beginPath(); ctx.arc(0, 0, s.size*0.14, 0, TAU); ctx.fill();
+      }
       ctx.restore();
     }
     ctx.globalAlpha = 1;
@@ -814,6 +1000,41 @@
     g.addColorStop(1, `rgba(184,50,39,${level})`);
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  function drawFrenzyOverlay(){
+    if(!frenzyActive) return;
+    ctx.save();
+    const pulse = 0.14 + Math.sin(time*5)*0.05;
+    ctx.fillStyle = `rgba(201,154,60,${pulse})`;
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = `800 ${Math.round(Math.min(W,H)*0.06)}px Georgia, serif`;
+    ctx.fillStyle = COL_GOLD;
+    ctx.shadowColor = 'rgba(201,154,60,0.7)'; ctx.shadowBlur = 18;
+    ctx.fillText('ÇILGINLIK! / FRENZY!', center.x, H*0.09);
+    ctx.shadowBlur = 0;
+    ctx.font = `500 ${Math.round(Math.min(W,H)*0.022)}px Georgia, serif`;
+    ctx.fillStyle = 'rgba(28,26,23,0.7)';
+    ctx.fillText(Math.ceil(frenzyTimer) + 's — lekeler zararsız / splats harmless', center.x, H*0.135);
+    ctx.restore();
+  }
+
+  function drawPickupToast(){
+    if(pickupToastTimer <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = clamp(pickupToastTimer/2.0, 0, 1) * (pickupToastTimer > 1.7 ? (2.0-pickupToastTimer)/0.3 : 1);
+    const w = Math.min(420, W*0.86), h = Math.max(46, H*0.06);
+    ctx.translate(center.x, H*0.20);
+    ctx.fillStyle = 'rgba(28,26,23,0.9)';
+    roundRect(-w/2, -h/2, w, h, h*0.22); ctx.fill();
+    ctx.strokeStyle = pickupToastColor; ctx.lineWidth = 2;
+    roundRect(-w/2, -h/2, w, h, h*0.22); ctx.stroke();
+    ctx.fillStyle = COL_PAPER;
+    ctx.font = `600 ${Math.round(h*0.34)}px Georgia, serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(pickupToastText, 0, 1);
     ctx.restore();
   }
 
@@ -1024,27 +1245,27 @@
     ctx.fillText('Nasıl Oynanır / How to Play', center.x, H*0.12);
 
     const lines = [
-      'Orb dış halkada otomatik döner.',
-      'The orb spins automatically on the outer ring.', '',
-      'Basılı tut → iç halkaya dal. Bırak → dışa savrul.',
-      'Hold to dive inward, release to swing back out.', '',
-      'Kırmızı mühürleri topla: puan + çarpan kazan.',
-      'Collect red seals for score and multiplier.', '',
-      'Halkalar arası mühürler riskli ama daha değerli.',
-      'Seals between rings are riskier but worth more.', '',
-      'Siyah mürekkep lekelerine DOKUNMA — oyunu bitirir!',
-      'Avoid black ink splats — one hit ends the run!', '',
-      'Renkli güçlendirmeler topla: Kalkan(S), Mıknatıs(M), ×2 Puan.',
-      'Grab power-ups: Shield(S), Magnet(M), ×2 Score.'
+      'Orb dış halkada otomatik döner. / The orb spins on the outer ring automatically.',
+      'Basılı tut → dal, bırak → savrul. / Hold to dive in, release to swing out.',
+      'Mühür topla: puan + çarpan. / Collect seals for score + multiplier.',
+      'Halkalar arası mühürler riskli, değerli. / Between-ring seals: riskier, worth more.',
+      'Kıl payı atlatınca bonus puan kazanırsın. / Near-miss a splat for a bonus.',
+      'Lekelere DOKUNMA — bazıları hareket, nabız atar ya da kovalar! / Avoid splats — some drift, pulse, or chase!',
+      'Güçlendirmeler: Kalkan(S) Mıknatıs(M) ×2 Puan. / Power-ups: Shield(S) Magnet(M) x2 Score.',
+      'Her 8 turda ÇILGINLIK: lekeler zararsız olur! / Every 8 laps: FRENZY — splats turn harmless!'
     ];
-    ctx.font = `400 ${Math.round(Math.min(W,H)*0.026)}px Georgia, serif`;
+    ctx.font = `400 ${Math.round(Math.min(W,H)*0.021)}px Georgia, serif`;
     ctx.fillStyle = 'rgba(28,26,23,0.8)';
-    let y = H*0.20;
-    const lh = Math.min(W,H)*0.042;
-    for(const l of lines){ ctx.fillText(l, center.x, y); y += lh; }
+    let y = H*0.19;
+    const lh = Math.min(W,H)*0.036;
+    const maxWidth = Math.min(560, W*0.88);
+    for(const l of lines){
+      for(const sub of wrapText(l, maxWidth)){ ctx.fillText(sub, center.x, y); y += lh; }
+      y += lh*0.25;
+    }
 
     const bw = Math.min(260, W*0.6), bh = Math.max(44, H*0.06);
-    drawInkButton(center.x, Math.min(y+30, H*0.93), bw, bh, 'Geri / Back', 'back');
+    drawInkButton(center.x, Math.min(y+22, H*0.95), bw, bh, 'Geri / Back', 'back');
   }
 
   function drawGameOver(){
@@ -1120,11 +1341,13 @@
     else {
       drawWorld();
       drawDangerVignette();
+      drawFrenzyOverlay();
       drawHUD();
       if(state === 'GAMEOVER') drawGameOver();
     }
     drawSoundToggle();
     drawAchievementToast();
+    drawPickupToast();
     drawToast();
     ctx.restore();
   }
