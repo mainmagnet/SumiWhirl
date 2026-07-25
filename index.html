@@ -1,0 +1,1153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#f3ede1">
+<title>SumiWhirl — Flow in the Ink Orbit</title>
+<style>
+  :root{ color-scheme: light; }
+  *{ margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; user-select:none; }
+  html,body{
+    width:100%; height:100%; overflow:hidden;
+    background:#f3ede1;
+    font-family: Georgia, "Times New Roman", "Hiragino Mincho ProN", "Noto Serif JP", serif;
+  }
+  #game{
+    display:block; width:100%; height:100%;
+    touch-action:none; cursor:pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(function(){
+  'use strict';
+
+  /* =========================================================
+     SumiWhirl — single-file sumi-e ink orbit arcade game
+     Everything below is drawn procedurally on <canvas>.
+     ========================================================= */
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const TAU = Math.PI * 2;
+
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+  /* ---------- palette ---------- */
+  const COL_INK       = '#1c1a17';
+  const COL_TEAL      = '#22c3b6';
+  const COL_TEAL_DARK = '#0d8f86';
+  const COL_RED       = '#b83227';
+  const COL_RED_DARK  = '#7d1f18';
+  const COL_PAPER     = '#f3ede1';
+  const COL_GOLD      = '#c99a3c';
+  const COL_VIOLET    = '#7c5cbf';
+
+  /* prestige orb-color tiers, unlocked permanently once best score crosses the threshold */
+  const ORB_TIERS = [
+    { min: 0,    core:'#ffffff', mid:'#22c3b6', dark:'#0d8f86' },
+    { min: 150,  core:'#ffffff', mid:'#2fe0d0', dark:'#0aa89c' },
+    { min: 400,  core:'#ffffff', mid:'#a98af0', dark:'#6a49b8' },
+    { min: 900,  core:'#fff6e0', mid:'#e0b13c', dark:'#a5781f' }
+  ];
+  function getOrbPalette(){
+    let t = ORB_TIERS[0];
+    for(const tier of ORB_TIERS){ if(highScore >= tier.min) t = tier; }
+    return t;
+  }
+
+  /* ---------- viewport / layout ---------- */
+  let W = 0, H = 0, DPR = 1;
+  let center = { x: 0, y: 0 };
+  let baseRadius = 100;
+  let outerR = 100, innerR = 55, midR = 77.5;
+  let paperCanvas = null;
+
+  const RING_SEGS = 72;
+  let outerJitter = [], innerJitter = [];
+
+  function buildRingJitter(){
+    outerJitter = new Array(RING_SEGS + 1).fill(0).map(() => Math.random() * 2 - 1);
+    innerJitter = new Array(RING_SEGS + 1).fill(0).map(() => Math.random() * 2 - 1);
+  }
+
+  function buildPaperTexture(){
+    const pw = Math.max(1, Math.round(W));
+    const ph = Math.max(1, Math.round(H));
+    const pc = document.createElement('canvas');
+    pc.width = pw; pc.height = ph;
+    const pctx = pc.getContext('2d');
+
+    const g = pctx.createRadialGradient(pw/2, ph*0.4, 0, pw/2, ph*0.4, Math.max(pw,ph)*0.8);
+    g.addColorStop(0, '#f8f3e8');
+    g.addColorStop(1, '#ece3d1');
+    pctx.fillStyle = g;
+    pctx.fillRect(0, 0, pw, ph);
+
+    for(let i = 0; i < 5; i++){
+      const bx = Math.random()*pw, by = Math.random()*ph, br = 120 + Math.random()*260;
+      const bg = pctx.createRadialGradient(bx, by, 0, bx, by, br);
+      bg.addColorStop(0, 'rgba(20,40,45,0.05)');
+      bg.addColorStop(1, 'rgba(20,40,45,0)');
+      pctx.fillStyle = bg;
+      pctx.beginPath(); pctx.arc(bx, by, br, 0, TAU); pctx.fill();
+    }
+
+    const dots = Math.min(16000, Math.floor(pw*ph*0.014));
+    pctx.globalAlpha = 0.55;
+    for(let i = 0; i < dots; i++){
+      const x = Math.random()*pw, y = Math.random()*ph;
+      pctx.fillStyle = Math.random() < 0.5 ? 'rgba(60,50,40,0.045)' : 'rgba(255,255,255,0.06)';
+      pctx.fillRect(x, y, 1, 1);
+    }
+    pctx.globalAlpha = 1;
+    paperCanvas = pc;
+  }
+
+  function resize(){
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    center.x = W / 2;
+    center.y = H * 0.52;
+    baseRadius = Math.min(W, H) * 0.34;
+    outerR = baseRadius;
+    innerR = baseRadius * 0.52;
+    midR = (outerR + innerR) / 2;
+
+    buildPaperTexture();
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 60));
+
+  /* ---------- helpers ---------- */
+  function normAngle(a){ a %= TAU; if(a < 0) a += TAU; return a; }
+  function angleDiff(a, b){ let d = (b - a) % TAU; if(d > Math.PI) d -= TAU; if(d < -Math.PI) d += TAU; return d; }
+  function lerp(a, b, t){ return a + (b - a) * t; }
+  function clamp(v, lo, hi){ return v < lo ? lo : (v > hi ? hi : v); }
+  function rand(min, max){ return min + Math.random() * (max - min); }
+  function hexToRgb(hex){ const v = parseInt(hex.replace('#',''), 16); return { r:(v>>16)&255, g:(v>>8)&255, b:v&255 }; }
+  function mixColor(c1, c2, t){
+    t = clamp(t, 0, 1);
+    const p1 = hexToRgb(c1), p2 = hexToRgb(c2);
+    return `rgb(${Math.round(lerp(p1.r,p2.r,t))},${Math.round(lerp(p1.g,p2.g,t))},${Math.round(lerp(p1.b,p2.b,t))})`;
+  }
+  function roundRect(x, y, w, h, r){
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+  }
+
+  /* ---------- game state ---------- */
+  let state = 'MENU'; // MENU, HOWTO, PLAYING, GAMEOVER_ANIM, GAMEOVER
+  let lastTime = 0, time = 0;
+
+  let orbAngleTotal = 0, orbAngleNorm = 0, orbRadius = 0, targetRadius = 0;
+  let angularSpeed = 0.9;
+  let isHolding = false;
+  let lap = 0;
+  let score = 0, multiplier = 1;
+  let flashAlpha = 0;
+  let shake = 0;
+  let gameOverTimer = 0;
+  let newRecord = false;
+  let prevHolding = false;
+  let dangerLevel = 0, dangerFlash = 0;
+
+  let splats = [], seals = [], particles = [], trail = [], powerups = [];
+  let uiButtons = [];
+  let toastText = '', toastTimer = 0;
+
+  const ANGLE_HIT_WIDTH = 0.11;
+  const RADIUS_BAND_FACTOR = 0.10;
+  const MID_MARGIN_FACTOR = 0.14;
+  const SPLAT_LIFESPAN_LAPS = 3;
+  const NEAR_MISS_WIDTH = 0.22;
+  const NEAR_MISS_BONUS = 15;
+  const SHIELD_MAX_DURATION = 12;
+  const MAGNET_DURATION = 6;
+  const DOUBLE_DURATION = 7;
+  const MAGNET_ANGLE_BONUS = 1.7;
+  const MAGNET_RADIUS_BONUS = 1.6;
+
+  /* power-up + near-miss run state */
+  let shieldActive = false, shieldTimer = 0, magnetTimer = 0, doubleTimer = 0;
+
+  function loadHighScore(){ try{ return parseInt(localStorage.getItem('sumiwhirl_highscore') || '0', 10) || 0; }catch(e){ return 0; } }
+  function saveHighScore(v){ try{ localStorage.setItem('sumiwhirl_highscore', String(v)); }catch(e){} }
+  let highScore = loadHighScore();
+
+  /* ---------- sound ---------- */
+  let soundEnabled = (function(){ try{ const v = localStorage.getItem('sumiwhirl_sound'); return v === null ? true : v === '1'; }catch(e){ return true; } })();
+  function saveSound(){ try{ localStorage.setItem('sumiwhirl_sound', soundEnabled ? '1' : '0'); }catch(e){} }
+  let audioCtx = null;
+  function ensureAudio(){
+    if(!audioCtx){ try{ audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }catch(e){} }
+    if(audioCtx && audioCtx.state === 'suspended'){ audioCtx.resume().catch(()=>{}); }
+  }
+  function beep(freq, dur, type, vol, delay){
+    if(!soundEnabled || !audioCtx) return;
+    const t0 = audioCtx.currentTime + (delay||0);
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type || 'sine';
+    osc.frequency.setValueAtTime(freq, t0);
+    gain.gain.setValueAtTime(0, t0);
+    gain.gain.linearRampToValueAtTime(vol||0.2, t0+0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0+dur);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(t0); osc.stop(t0+dur+0.02);
+  }
+  function playCollect(zone){
+    const base = zone === 'between' ? 880 : 660;
+    beep(base, 0.12, 'triangle', 0.22, 0);
+    beep(base*1.5, 0.14, 'sine', 0.12, 0.03);
+  }
+  function playSplat(){
+    if(!soundEnabled || !audioCtx) return;
+    const t0 = audioCtx.currentTime;
+    const bufferSize = Math.floor(audioCtx.sampleRate * 0.3);
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for(let i = 0; i < bufferSize; i++) data[i] = (Math.random()*2-1) * (1 - i/bufferSize);
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = buffer;
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(0.3, t0);
+    gain.gain.exponentialRampToValueAtTime(0.001, t0+0.3);
+    noise.connect(gain); gain.connect(audioCtx.destination);
+    noise.start(t0);
+    beep(110, 0.35, 'sawtooth', 0.18, 0);
+  }
+  function playLap(){ beep(520, 0.08, 'sine', 0.07, 0); }
+  function playPowerup(){ beep(440,0.1,'square',0.14,0); beep(660,0.12,'square',0.11,0.06); beep(880,0.14,'square',0.09,0.12); }
+  function playNearMiss(){ beep(1000, 0.09, 'sine', 0.1, 0); }
+  function playUI(){ beep(300, 0.05, 'sine', 0.08, 0); }
+  function playMiss(){ beep(480, 0.09, 'triangle', 0.14, 0); beep(300, 0.12, 'triangle', 0.12, 0.06); }
+  function playSweep(from, to, dur, vol){
+    if(!soundEnabled || !audioCtx) return;
+    const t0 = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(from, t0);
+    osc.frequency.exponentialRampToValueAtTime(to, t0+dur);
+    gain.gain.setValueAtTime(0, t0);
+    gain.gain.linearRampToValueAtTime(vol, t0+0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0+dur);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(t0); osc.stop(t0+dur+0.02);
+  }
+  function playDive(){ playSweep(300, 560, 0.16, 0.1); }
+  function playSwingOut(){ playSweep(520, 260, 0.2, 0.09); }
+  function vibrate(pattern){ try{ if(navigator.vibrate) navigator.vibrate(pattern); }catch(e){} }
+
+  /* ---------- daily streak ---------- */
+  let streakCount = 0;
+  function loadStreak(){
+    try{
+      const today = new Date().toISOString().slice(0,10);
+      const last = localStorage.getItem('sumiwhirl_lastplay');
+      let count = parseInt(localStorage.getItem('sumiwhirl_streak') || '0', 10) || 0;
+      if(last === today){ /* already counted today */ }
+      else{
+        if(last){
+          const diffDays = Math.round((new Date(today) - new Date(last)) / 86400000);
+          count = diffDays === 1 ? count + 1 : 1;
+        } else count = 1;
+        localStorage.setItem('sumiwhirl_lastplay', today);
+        localStorage.setItem('sumiwhirl_streak', String(count));
+      }
+      streakCount = count;
+    }catch(e){ streakCount = 0; }
+  }
+
+  /* ---------- achievements ---------- */
+  const ACHIEVEMENTS = [
+    { id:'first_seal', name:'İlk Mühür / First Seal',        desc:'Bir mühür topla / Collect a seal' },
+    { id:'chain5',     name:'Mükemmel Zincir / Perfect Chain', desc:'×5 çarpana ulaş / Reach ×5 multiplier' },
+    { id:'lap10',      name:'Dayanıklı / Endurance',          desc:'10 tur hayatta kal / Survive 10 laps' },
+    { id:'lap20',      name:'Usta / Master',                  desc:'20 tur hayatta kal / Survive 20 laps' },
+    { id:'score300',   name:'300 Puan / 300 Points',          desc:'Tek turda 300 puan / Score 300 in one run' },
+    { id:'score1000',  name:'1000 Puan / 1000 Points',        desc:'Tek turda 1000 puan / Score 1000 in one run' },
+    { id:'powerup',    name:'Güç Avcısı / Power Hunter',      desc:'Bir güçlendirme topla / Collect a power-up' },
+    { id:'closecall',  name:'Kıl Payı / Close Call',          desc:'Bir lekeden kıl payı kaç / Survive a near miss' }
+  ];
+  let unlockedAchievements = new Set();
+  function loadAchievements(){ try{ unlockedAchievements = new Set(JSON.parse(localStorage.getItem('sumiwhirl_achievements') || '[]')); }catch(e){ unlockedAchievements = new Set(); } }
+  function saveAchievements(){ try{ localStorage.setItem('sumiwhirl_achievements', JSON.stringify([...unlockedAchievements])); }catch(e){} }
+  let achievementQueue = [], currentAchievementToast = null, achievementTimer = 0;
+  function checkAchievement(id){
+    if(unlockedAchievements.has(id)) return;
+    unlockedAchievements.add(id);
+    saveAchievements();
+    const a = ACHIEVEMENTS.find(x => x.id === id);
+    if(a) achievementQueue.push(a);
+  }
+  function checkScoreAchievements(){
+    if(score >= 300) checkAchievement('score300');
+    if(score >= 1000) checkAchievement('score1000');
+  }
+
+  function resetGame(){
+    orbAngleTotal = 0; orbAngleNorm = 0;
+    orbRadius = outerR; targetRadius = outerR;
+    angularSpeed = 0.9; isHolding = false;
+    lap = 0; score = 0; multiplier = 1;
+    splats = []; seals = []; particles = []; trail = []; powerups = [];
+    shake = 0; gameOverTimer = 0; newRecord = false; flashAlpha = 0;
+    shieldActive = false; shieldTimer = 0; magnetTimer = 0; doubleTimer = 0;
+    prevHolding = false; dangerLevel = 0; dangerFlash = 0;
+  }
+  function startGame(){ resetGame(); state = 'PLAYING'; }
+
+  /* ---------- spawning ---------- */
+  function spawnSplat(){
+    const zone = Math.random() < 0.5 ? 'outer' : 'inner';
+    const angle = normAngle(orbAngleNorm + rand(0.28, 0.85) * TAU);
+    const spikes = 8 + Math.floor(Math.random()*3);
+    const spikeData = [];
+    for(let i = 0; i < spikes*2; i++){ spikeData.push(i % 2 === 0 ? rand(0.55,1.05) : rand(0.18,0.4)); }
+    splats.push({
+      zone, angle, spikeData,
+      size: baseRadius * rand(0.045, 0.065),
+      expireAbs: orbAngleTotal + SPLAT_LIFESPAN_LAPS * TAU,
+      rot: rand(0, TAU),
+      closeThisPass: false,
+      lastNearMissLap: -1,
+      driftAmp: rand(0.03, 0.07),
+      driftSpeed: rand(0.6, 1.3),
+      driftPhase: rand(0, TAU)
+    });
+  }
+  function splatAngle(s){
+    const amp = s.driftAmp * (1 + Math.min(lap*0.012, 0.6));
+    return normAngle(s.angle + Math.sin(time*s.driftSpeed + s.driftPhase) * amp);
+  }
+
+  function spawnPowerup(){
+    const types = ['shield', 'magnet', 'double'];
+    const type = types[Math.floor(Math.random()*types.length)];
+    const zone = Math.random() < 0.5 ? 'outer' : 'inner';
+    const offset = rand(0.3, 0.85);
+    powerups.push({
+      type, zone,
+      angle: normAngle(orbAngleNorm + offset*TAU),
+      targetAbs: orbAngleTotal + offset*TAU,
+      pulse: Math.random()*TAU
+    });
+  }
+  function powerupColor(type){ return type === 'shield' ? COL_TEAL : (type === 'magnet' ? COL_VIOLET : COL_GOLD); }
+  function powerupLabel(type){ return type === 'shield' ? 'S' : (type === 'magnet' ? 'M' : '2×'); }
+
+  function spawnSeal(){
+    const offset = rand(0.3, 0.85);
+    const angle = normAngle(orbAngleNorm + offset * TAU);
+    const pBetween = clamp(0.15 + lap*0.01, 0.15, 0.4);
+    const zone = Math.random() < pBetween ? 'between' : (Math.random() < 0.5 ? 'outer' : 'inner');
+    seals.push({
+      zone, angle,
+      targetAbs: orbAngleTotal + offset * TAU,
+      value: zone === 'between' ? 25 : 10,
+      pulse: Math.random() * TAU
+    });
+  }
+
+  function spawnLapContent(currentLap){
+    const splatCount = 1 + (currentLap >= 4 ? 1 : 0) + (currentLap >= 9 ? 1 : 0) + (currentLap >= 15 ? 1 : 0);
+    for(let i = 0; i < splatCount; i++) spawnSplat();
+    const sealCount = 1 + (Math.random() < 0.55 ? 1 : 0);
+    for(let i = 0; i < sealCount; i++) spawnSeal();
+    if(currentLap >= 2 && powerups.length === 0 && Math.random() < 0.22) spawnPowerup();
+  }
+
+  /* ---------- particles ---------- */
+  function spawnBurst(x, y, color, count){
+    for(let i = 0; i < count; i++){
+      const a = Math.random()*TAU, sp = rand(30,140);
+      particles.push({ x, y, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, life:rand(0.4,0.9), maxLife:0.9, color, size:rand(1.5,3.5), drag:0.94 });
+    }
+    if(particles.length > 260) particles.splice(0, particles.length - 260);
+  }
+  function spawnSplatterBurst(x, y, count){
+    for(let i = 0; i < count; i++){
+      const a = Math.random()*TAU, sp = rand(40,260);
+      particles.push({ x, y, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, life:rand(0.5,1.3), maxLife:1.3, color:COL_INK, size:rand(2,6), drag:0.9 });
+    }
+  }
+  function updateParticles(dt){
+    for(let i = particles.length-1; i >= 0; i--){
+      const p = particles[i];
+      p.life -= dt;
+      if(p.life <= 0){ particles.splice(i,1); continue; }
+      p.x += p.vx*dt; p.y += p.vy*dt;
+      const d = Math.pow(p.drag, dt*60);
+      p.vx *= d; p.vy *= d;
+    }
+  }
+
+  /* ---------- collection / hazard resolution ---------- */
+  function collectSeal(se, x, y){
+    checkAchievement('first_seal');
+    score += se.value * multiplier * (doubleTimer > 0 ? 2 : 1);
+    multiplier = Math.min(5, multiplier + 1);
+    if(multiplier >= 5) checkAchievement('chain5');
+    flashAlpha = 0.35;
+    spawnBurst(x, y, se.zone === 'between' ? COL_RED : COL_TEAL, 18);
+    playCollect(se.zone);
+    vibrate(15);
+    checkScoreAchievements();
+  }
+  function missSeal(){
+    if(multiplier > 1){ dangerFlash = Math.max(dangerFlash, 0.55); playMiss(); vibrate(25); }
+    multiplier = 1;
+  }
+
+  function awardNearMiss(x, y){
+    score += NEAR_MISS_BONUS * multiplier;
+    spawnBurst(x, y, '#ffffff', 10);
+    playNearMiss();
+    vibrate(10);
+    checkAchievement('closecall');
+    checkScoreAchievements();
+  }
+
+  function collectPowerup(pu, x, y){
+    if(pu.type === 'shield'){ shieldActive = true; shieldTimer = SHIELD_MAX_DURATION; }
+    else if(pu.type === 'magnet'){ magnetTimer = MAGNET_DURATION; }
+    else if(pu.type === 'double'){ doubleTimer = DOUBLE_DURATION; }
+    spawnBurst(x, y, powerupColor(pu.type), 22);
+    playPowerup();
+    vibrate([15,30,15]);
+    checkAchievement('powerup');
+  }
+
+  function consumeShield(x, y){
+    shieldActive = false; shieldTimer = 0;
+    spawnBurst(x, y, COL_TEAL, 30);
+    playPowerup();
+    vibrate([20]);
+  }
+
+  function triggerGameOver(x, y){
+    state = 'GAMEOVER_ANIM';
+    gameOverTimer = 0.85;
+    shake = 1;
+    spawnSplatterBurst(x, y, 46);
+    playSplat();
+    vibrate([30,20,60]);
+  }
+
+  /* ---------- input ---------- */
+  function pointToCanvas(evt){
+    const rect = canvas.getBoundingClientRect();
+    return { x: evt.clientX - rect.left, y: evt.clientY - rect.top };
+  }
+  function hitButton(p){
+    for(const b of uiButtons){
+      if(p.x >= b.x && p.x <= b.x+b.w && p.y >= b.y && p.y <= b.y+b.h) return b;
+    }
+    return null;
+  }
+  function handleButton(action){
+    if(action !== 'togglesound') playUI();
+    if(action === 'start') startGame();
+    else if(action === 'howto') state = 'HOWTO';
+    else if(action === 'back') state = 'MENU';
+    else if(action === 'restart') startGame();
+    else if(action === 'menu') state = 'MENU';
+    else if(action === 'share') doShare();
+    else if(action === 'achievements') state = 'ACHIEVEMENTS';
+    else if(action === 'togglesound'){ soundEnabled = !soundEnabled; saveSound(); if(soundEnabled){ ensureAudio(); playUI(); } }
+    else if(action === 'highscore'){ toastText = 'En Yüksek Skor / Best: ' + Math.floor(highScore); toastTimer = 1.8; }
+  }
+  function doShare(){
+    const text = `SumiWhirl — Score: ${Math.floor(score)}`;
+    try{
+      if(navigator.share){ navigator.share({ title:'SumiWhirl', text }).catch(()=>{}); }
+      else if(navigator.clipboard){ navigator.clipboard.writeText(text).then(()=>{ toastText='Kopyalandı! / Copied!'; toastTimer=1.6; }); }
+    }catch(e){}
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    ensureAudio();
+    const p = pointToCanvas(e);
+    const b = hitButton(p);
+    if(b){ handleButton(b.action); return; }
+    if(state === 'PLAYING') isHolding = true;
+    else if(state === 'GAMEOVER') startGame();
+  });
+  canvas.addEventListener('pointerup', () => { isHolding = false; });
+  canvas.addEventListener('pointercancel', () => { isHolding = false; });
+  canvas.addEventListener('pointerleave', () => { isHolding = false; });
+  window.addEventListener('keydown', (e) => { if(e.code === 'Space'){ e.preventDefault(); if(state === 'PLAYING') isHolding = true; } });
+  window.addEventListener('keyup', (e) => { if(e.code === 'Space') isHolding = false; });
+  document.addEventListener('visibilitychange', () => { if(document.hidden) isHolding = false; });
+
+  /* ---------- update ---------- */
+  function update(dt){
+    time += dt;
+    if(toastTimer > 0) toastTimer -= dt;
+
+    if(achievementTimer > 0) achievementTimer -= dt;
+    else if(achievementQueue.length){ currentAchievementToast = achievementQueue.shift(); achievementTimer = 2.6; }
+
+    if(state === 'MENU' || state === 'HOWTO' || state === 'ACHIEVEMENTS') return;
+
+    if(state === 'GAMEOVER_ANIM'){
+      shake = Math.max(0, shake - dt*1.6);
+      updateParticles(dt);
+      gameOverTimer -= dt;
+      if(gameOverTimer <= 0){
+        state = 'GAMEOVER';
+        if(score > highScore){ highScore = score; saveHighScore(Math.floor(highScore)); newRecord = true; }
+      }
+      return;
+    }
+
+    if(state === 'GAMEOVER') return;
+
+    /* PLAYING */
+    orbAngleTotal += angularSpeed * dt;
+    orbAngleNorm = normAngle(orbAngleTotal);
+    targetRadius = isHolding ? innerR : outerR;
+    const ease = 1 - Math.pow(0.0025, dt);
+    orbRadius = lerp(orbRadius, targetRadius, ease);
+    angularSpeed = clamp(0.9 + lap*0.035, 0.9, 2.6);
+
+    if(isHolding !== prevHolding){
+      if(isHolding) playDive(); else playSwingOut();
+      prevHolding = isHolding;
+    }
+
+    const newLap = Math.floor(orbAngleTotal / TAU);
+    if(newLap > lap){
+      lap = newLap;
+      spawnLapContent(lap);
+      playLap();
+      if(lap >= 10) checkAchievement('lap10');
+      if(lap >= 20) checkAchievement('lap20');
+    }
+
+    if(shieldTimer > 0){ shieldTimer = Math.max(0, shieldTimer - dt); if(shieldTimer === 0) shieldActive = false; }
+    if(magnetTimer > 0) magnetTimer = Math.max(0, magnetTimer - dt);
+    if(doubleTimer > 0) doubleTimer = Math.max(0, doubleTimer - dt);
+    if(dangerFlash > 0) dangerFlash = Math.max(0, dangerFlash - dt*1.8);
+
+    const lx = Math.cos(orbAngleNorm) * orbRadius;
+    const ly = Math.sin(orbAngleNorm) * orbRadius;
+
+    trail.push({ x:lx, y:ly });
+    if(trail.length > 14) trail.shift();
+
+    const splatHitWidth = ANGLE_HIT_WIDTH * (1 + Math.min(lap*0.01, 0.3));
+    let dangerRaw = 0;
+    for(let i = splats.length-1; i >= 0; i--){
+      const s = splats[i];
+      if(orbAngleTotal > s.expireAbs){ splats.splice(i,1); continue; }
+      const zoneR = s.zone === 'outer' ? outerR : innerR;
+      const radiusMatch = Math.abs(orbRadius - zoneR) < outerR*RADIUS_BAND_FACTOR;
+      const sAngle = splatAngle(s);
+      const absDiff = Math.abs(angleDiff(orbAngleNorm, sAngle));
+      if(radiusMatch && absDiff < splatHitWidth){
+        if(shieldActive){ consumeShield(lx, ly); }
+        else{ triggerGameOver(lx, ly); updateParticles(dt); return; }
+      } else if(radiusMatch && absDiff < NEAR_MISS_WIDTH){
+        s.closeThisPass = true;
+        dangerRaw = Math.max(dangerRaw, clamp(1 - absDiff/NEAR_MISS_WIDTH, 0, 1));
+      } else if(s.closeThisPass){
+        s.closeThisPass = false;
+        if(s.lastNearMissLap !== lap){ awardNearMiss(lx, ly); s.lastNearMissLap = lap; }
+      }
+    }
+    dangerLevel = lerp(dangerLevel, dangerRaw, 1 - Math.pow(0.001, dt));
+
+    const margin = outerR * MID_MARGIN_FACTOR;
+    const magnetOn = magnetTimer > 0;
+    const difficultyTighten = clamp(1 - lap*0.012, 0.65, 1);
+    const sealAngleWidth = ANGLE_HIT_WIDTH * difficultyTighten * (magnetOn ? MAGNET_ANGLE_BONUS : 1);
+    const sealRadiusBand = outerR * RADIUS_BAND_FACTOR * (magnetOn ? MAGNET_RADIUS_BONUS : 1);
+    for(let i = seals.length-1; i >= 0; i--){
+      const se = seals[i];
+      const diff = se.targetAbs - orbAngleTotal;
+      let zoneMatch;
+      if(se.zone === 'outer') zoneMatch = Math.abs(orbRadius - outerR) < sealRadiusBand;
+      else if(se.zone === 'inner') zoneMatch = Math.abs(orbRadius - innerR) < sealRadiusBand;
+      else zoneMatch = orbRadius > innerR + margin && orbRadius < outerR - margin;
+
+      if(zoneMatch && Math.abs(diff) < sealAngleWidth){
+        collectSeal(se, lx, ly);
+        seals.splice(i,1);
+      } else if(diff < -sealAngleWidth){
+        missSeal();
+        seals.splice(i,1);
+      }
+    }
+
+    for(let i = powerups.length-1; i >= 0; i--){
+      const pu = powerups[i];
+      const diff = pu.targetAbs - orbAngleTotal;
+      const zoneMatch = pu.zone === 'outer'
+        ? Math.abs(orbRadius - outerR) < outerR*RADIUS_BAND_FACTOR
+        : Math.abs(orbRadius - innerR) < outerR*RADIUS_BAND_FACTOR;
+      if(zoneMatch && Math.abs(diff) < ANGLE_HIT_WIDTH){
+        collectPowerup(pu, lx, ly);
+        powerups.splice(i,1);
+      } else if(diff < -ANGLE_HIT_WIDTH){
+        powerups.splice(i,1);
+      }
+    }
+
+    updateParticles(dt);
+    if(flashAlpha > 0) flashAlpha = Math.max(0, flashAlpha - dt*2.2);
+  }
+
+  /* ---------- drawing ---------- */
+  function drawBackground(){
+    if(paperCanvas) ctx.drawImage(paperCanvas, 0, 0, W, H);
+    else { ctx.fillStyle = COL_PAPER; ctx.fillRect(0,0,W,H); }
+  }
+
+  function drawRing(r, jitter, glow){
+    ctx.save();
+    const segs = jitter.length - 1;
+    ctx.beginPath();
+    for(let i = 0; i <= segs; i++){
+      const a = (i/segs) * TAU;
+      const wobble = Math.sin(a*3 + time*0.6) * r*0.008 + jitter[i]*r*0.018;
+      const rr = r + wobble;
+      const x = Math.cos(a)*rr, y = Math.sin(a)*rr;
+      if(i === 0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.closePath();
+    if(glow){ ctx.shadowColor = 'rgba(34,195,182,0.65)'; ctx.shadowBlur = 26; }
+    ctx.lineWidth = r*0.028;
+    ctx.strokeStyle = COL_INK;
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = r*0.010;
+    ctx.strokeStyle = 'rgba(34,195,182,0.55)';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawSplats(){
+    for(const s of splats){
+      let opacity = 1;
+      const remain = s.expireAbs - orbAngleTotal;
+      if(remain < 0.5*TAU) opacity = clamp(remain/(0.5*TAU), 0, 1);
+      const zoneR = s.zone === 'outer' ? outerR : innerR;
+      const sAngle = splatAngle(s);
+      const x = Math.cos(sAngle)*zoneR, y = Math.sin(sAngle)*zoneR;
+      ctx.save();
+      ctx.translate(x,y);
+      ctx.rotate(sAngle + s.rot*0.15);
+      ctx.globalAlpha = opacity;
+      ctx.fillStyle = COL_INK;
+      ctx.beginPath();
+      const n = s.spikeData.length;
+      for(let i = 0; i < n; i++){
+        const ang = (i/n)*TAU;
+        const rad = s.size * s.spikeData[i];
+        const px = Math.cos(ang)*rad, py = Math.sin(ang)*rad;
+        if(i === 0) ctx.moveTo(px,py); else ctx.lineTo(px,py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha = opacity*0.5;
+      ctx.strokeStyle = 'rgba(150,20,10,0.4)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawSeals(){
+    for(const se of seals){
+      const zoneR = se.zone === 'outer' ? outerR : (se.zone === 'inner' ? innerR : midR);
+      const x = Math.cos(se.angle)*zoneR, y = Math.sin(se.angle)*zoneR;
+      const pulse = 1 + Math.sin(time*4 + se.pulse)*0.08;
+      ctx.save();
+      ctx.translate(x,y);
+      const rad = baseRadius * (se.zone === 'between' ? 0.052 : 0.044) * pulse;
+      ctx.shadowColor = 'rgba(184,50,39,0.75)';
+      ctx.shadowBlur = 16;
+      const g = ctx.createRadialGradient(0,0,0,0,0,rad);
+      g.addColorStop(0, se.zone === 'between' ? '#e6503f' : '#c0392b');
+      g.addColorStop(1, COL_RED_DARK);
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(0,0,rad,0,TAU); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx.lineWidth = rad*0.12;
+      ctx.beginPath(); ctx.arc(0,0,rad*0.62,0,TAU); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawPowerups(){
+    for(const pu of powerups){
+      const zoneR = pu.zone === 'outer' ? outerR : innerR;
+      const x = Math.cos(pu.angle)*zoneR, y = Math.sin(pu.angle)*zoneR;
+      const pulse = 1 + Math.sin(time*5 + pu.pulse)*0.12;
+      const col = powerupColor(pu.type);
+      ctx.save();
+      ctx.translate(x,y);
+      const rad = baseRadius*0.05*pulse;
+      ctx.shadowColor = col; ctx.shadowBlur = 18;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = rad*0.22;
+      ctx.beginPath(); ctx.arc(0,0,rad,0,TAU); ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(243,237,225,0.9)';
+      ctx.beginPath(); ctx.arc(0,0,rad*0.72,0,TAU); ctx.fill();
+      ctx.fillStyle = col;
+      ctx.font = `700 ${Math.round(rad*0.85)}px Georgia, serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(powerupLabel(pu.type), 0, 1);
+      ctx.restore();
+    }
+  }
+
+  function drawTrailAndOrb(){
+    const palette = getOrbPalette();
+    for(let i = 0; i < trail.length; i++){
+      const t = trail[i];
+      const a = (i+1)/trail.length;
+      ctx.globalAlpha = a*0.35;
+      ctx.fillStyle = palette.mid;
+      ctx.beginPath(); ctx.arc(t.x, t.y, baseRadius*0.02*a, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    const x = Math.cos(orbAngleNorm)*orbRadius, y = Math.sin(orbAngleNorm)*orbRadius;
+    const rad = baseRadius*0.05;
+    ctx.save();
+
+    if(magnetTimer > 0){
+      ctx.globalAlpha = 0.35 + Math.sin(time*6)*0.1;
+      ctx.strokeStyle = COL_VIOLET;
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, rad*2.4, 0, TAU); ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    if(doubleTimer > 0){
+      ctx.globalAlpha = 0.5;
+      ctx.strokeStyle = COL_GOLD;
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(x, y, rad*1.5, 0, TAU); ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    ctx.shadowColor = doubleTimer > 0 ? 'rgba(201,154,60,0.9)' : 'rgba(34,195,182,0.9)';
+    ctx.shadowBlur = 22;
+    const g = ctx.createRadialGradient(x,y,0,x,y,rad);
+    g.addColorStop(0, palette.core);
+    g.addColorStop(0.5, palette.mid);
+    g.addColorStop(1, palette.dark);
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(x,y,rad,0,TAU); ctx.fill();
+    ctx.shadowBlur = 0;
+
+    if(shieldActive){
+      ctx.globalAlpha = 0.55 + Math.sin(time*8)*0.15;
+      ctx.strokeStyle = COL_TEAL;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(x, y, rad*1.35, 0, TAU); ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    if(flashAlpha > 0){
+      ctx.globalAlpha = flashAlpha;
+      ctx.strokeStyle = palette.mid;
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, rad+6+(0.35-flashAlpha)*40, 0, TAU); ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    ctx.restore();
+  }
+
+  function drawParticlesWorld(){
+    for(const p of particles){
+      const a = clamp(p.life/p.maxLife, 0, 1);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawWorld(){
+    ctx.save();
+    ctx.translate(center.x, center.y);
+    drawRing(outerR, outerJitter, true);
+    drawRing(innerR, innerJitter, false);
+    drawSplats();
+    drawSeals();
+    drawPowerups();
+    drawTrailAndOrb();
+    drawParticlesWorld();
+    ctx.restore();
+  }
+
+  function drawDangerVignette(){
+    const level = Math.max(dangerLevel*0.4, dangerFlash*0.55);
+    if(level <= 0.01) return;
+    ctx.save();
+    const g = ctx.createRadialGradient(center.x, center.y, Math.min(W,H)*0.28, center.x, center.y, Math.max(W,H)*0.75);
+    g.addColorStop(0, 'rgba(184,50,39,0)');
+    g.addColorStop(1, `rgba(184,50,39,${level})`);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  function drawHUD(){
+    ctx.save();
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = COL_INK;
+    ctx.font = `600 ${Math.round(H*0.045)}px Georgia, serif`;
+    ctx.textAlign = 'left';
+    ctx.fillText(Math.floor(score).toString(), W*0.06, H*0.03);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = mixColor(COL_TEAL, COL_RED, (multiplier-1)/4);
+    ctx.font = `600 ${Math.round(H*0.03)}px Georgia, serif`;
+    ctx.fillText('×'+multiplier, W*0.94, H*0.032);
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(28,26,23,0.65)';
+    ctx.font = `${Math.round(H*0.02)}px Georgia, serif`;
+    ctx.fillText('Tur / Lap ' + lap, W*0.5, H*0.03);
+
+    const dots = 8, cyc = lap % dots;
+    const dotY = H*0.065, spacing = Math.min(22, W*0.03);
+    const startX = W*0.5 - (dots-1)*spacing/2;
+    for(let i = 0; i < dots; i++){
+      ctx.beginPath();
+      ctx.arc(startX + i*spacing, dotY, 4.5, 0, TAU);
+      ctx.fillStyle = i <= cyc ? getOrbPalette().mid : 'rgba(28,26,23,0.2)';
+      ctx.fill();
+    }
+    ctx.restore();
+    drawActiveEffects();
+  }
+
+  function drawActiveEffects(){
+    const badges = [];
+    if(shieldActive) badges.push({ col: COL_TEAL, t: shieldTimer/SHIELD_MAX_DURATION, label:'S' });
+    if(magnetTimer > 0) badges.push({ col: COL_VIOLET, t: magnetTimer/MAGNET_DURATION, label:'M' });
+    if(doubleTimer > 0) badges.push({ col: COL_GOLD, t: doubleTimer/DOUBLE_DURATION, label:'2×' });
+    if(!badges.length) return;
+    ctx.save();
+    const r = Math.min(18, H*0.024);
+    const gap = r*2.4;
+    let bx = W*0.5 - (badges.length-1)*gap/2;
+    const by = H*0.11;
+    for(const b of badges){
+      ctx.beginPath(); ctx.arc(bx, by, r, 0, TAU);
+      ctx.strokeStyle = 'rgba(28,26,23,0.25)'; ctx.lineWidth = 3; ctx.stroke();
+      ctx.beginPath(); ctx.arc(bx, by, r, -Math.PI/2, -Math.PI/2 + TAU*clamp(b.t,0,1));
+      ctx.strokeStyle = b.col; ctx.lineWidth = 3; ctx.stroke();
+      ctx.fillStyle = COL_INK;
+      ctx.font = `700 ${Math.round(r*0.9)}px Georgia, serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(b.label, bx, by+1);
+      bx += gap;
+    }
+    ctx.restore();
+  }
+
+  function drawSoundToggle(){
+    const r = Math.min(18, H*0.022);
+    const cx = W - r - 14, cy = r + 14;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU);
+    ctx.fillStyle = 'rgba(28,26,23,0.85)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(34,195,182,0.5)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.strokeStyle = COL_PAPER; ctx.fillStyle = COL_PAPER; ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(cx-r*0.5, cy-r*0.18); ctx.lineTo(cx-r*0.18, cy-r*0.18);
+    ctx.lineTo(cx+r*0.12, cy-r*0.42); ctx.lineTo(cx+r*0.12, cy+r*0.42);
+    ctx.lineTo(cx-r*0.18, cy+r*0.18); ctx.lineTo(cx-r*0.5, cy+r*0.18);
+    ctx.closePath(); ctx.fill();
+    if(soundEnabled){
+      ctx.beginPath(); ctx.arc(cx+r*0.22, cy, r*0.55, -0.6, 0.6); ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(cx+r*0.12, cy-r*0.42); ctx.lineTo(cx+r*0.55, cy+r*0.5);
+      ctx.moveTo(cx+r*0.55, cy-r*0.42); ctx.lineTo(cx+r*0.12, cy+r*0.5);
+      ctx.stroke();
+    }
+    ctx.restore();
+    uiButtons.push({ x: cx-r, y: cy-r, w: r*2, h: r*2, action: 'togglesound' });
+  }
+
+  function drawAchievementToast(){
+    if(!currentAchievementToast || achievementTimer <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = clamp(achievementTimer/2.6, 0, 1) * (achievementTimer > 2.3 ? (2.6-achievementTimer)/0.3 : 1);
+    const w = Math.min(340, W*0.8), h = Math.max(50, H*0.07);
+    const cy = H*0.16;
+    ctx.translate(center.x, cy);
+    ctx.fillStyle = 'rgba(28,26,23,0.92)';
+    roundRect(-w/2, -h/2, w, h, h*0.2); ctx.fill();
+    ctx.strokeStyle = COL_GOLD; ctx.lineWidth = 2;
+    roundRect(-w/2, -h/2, w, h, h*0.2); ctx.stroke();
+    ctx.fillStyle = COL_GOLD;
+    ctx.font = `700 ${Math.round(h*0.28)}px Georgia, serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('Başarım Açıldı / Achievement Unlocked', 0, -h*0.2);
+    ctx.fillStyle = COL_PAPER;
+    ctx.font = `600 ${Math.round(h*0.24)}px Georgia, serif`;
+    ctx.fillText(currentAchievementToast.name, 0, h*0.18);
+    ctx.restore();
+  }
+
+  function drawInkButton(cx, cy, w, h, label, action){
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.fillStyle = 'rgba(28,26,23,0.92)';
+    roundRect(-w/2, -h/2, w, h, h*0.22);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(34,195,182,0.6)';
+    ctx.lineWidth = 2;
+    roundRect(-w/2, -h/2, w, h, h*0.22);
+    ctx.stroke();
+    ctx.fillStyle = COL_PAPER;
+    ctx.font = `600 ${Math.round(h*0.36)}px Georgia, serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(label, 0, 1);
+    ctx.restore();
+    uiButtons.push({ x: cx-w/2, y: cy-h/2, w, h, action });
+  }
+
+  function drawMenu(){
+    ctx.save();
+    ctx.translate(center.x, H*0.30);
+    ctx.strokeStyle = 'rgba(34,195,182,0.35)';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(0, 0, Math.min(W,H)*0.22, 0, TAU); ctx.stroke();
+    ctx.restore();
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = COL_INK;
+    ctx.font = `800 ${Math.round(Math.min(W,H)*0.13)}px Georgia, serif`;
+    ctx.fillText('SumiWhirl', center.x, H*0.34);
+
+    ctx.strokeStyle = COL_TEAL;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    const uw = Math.min(W,H)*0.34;
+    ctx.moveTo(center.x-uw/2, H*0.385);
+    ctx.quadraticCurveTo(center.x, H*0.40, center.x+uw/2, H*0.383);
+    ctx.stroke();
+
+    ctx.font = `400 ${Math.round(Math.min(W,H)*0.032)}px Georgia, serif`;
+    ctx.fillStyle = 'rgba(28,26,23,0.75)';
+    ctx.fillText('Mürekkep yörüngesinde ak', center.x, H*0.43);
+    ctx.font = `italic 400 ${Math.round(Math.min(W,H)*0.026)}px Georgia, serif`;
+    ctx.fillStyle = 'rgba(28,26,23,0.55)';
+    ctx.fillText('Flow in the ink orbit', center.x, H*0.465);
+
+    if(streakCount > 1){
+      ctx.font = `600 ${Math.round(Math.min(W,H)*0.024)}px Georgia, serif`;
+      ctx.fillStyle = COL_GOLD;
+      ctx.fillText('Seri / Streak: ' + streakCount + ' gün / days', center.x, H*0.50);
+    }
+
+    const bw = Math.min(340, W*0.72), bh = Math.max(42, H*0.058);
+    drawInkButton(center.x, H*0.575, bw, bh, 'Başla / Start', 'start');
+    drawInkButton(center.x, H*0.575+bh*1.28, bw, bh, 'Nasıl Oynanır / How to Play', 'howto');
+    drawInkButton(center.x, H*0.575+bh*2.56, bw*0.9, bh*0.85, 'En Yüksek Skor: '+Math.floor(highScore), 'highscore');
+    drawInkButton(center.x, H*0.575+bh*3.72, bw*0.9, bh*0.85, 'Başarımlar / Achievements ' + unlockedAchievements.size + '/' + ACHIEVEMENTS.length, 'achievements');
+  }
+
+  function drawAchievements(){
+    ctx.textAlign = 'center';
+    ctx.fillStyle = COL_INK;
+    ctx.font = `700 ${Math.round(Math.min(W,H)*0.05)}px Georgia, serif`;
+    ctx.fillText('Başarımlar / Achievements', center.x, H*0.10);
+
+    const rowH = Math.min(64, H*0.085);
+    const listW = Math.min(460, W*0.86);
+    let y = H*0.17;
+    for(const a of ACHIEVEMENTS){
+      const unlocked = unlockedAchievements.has(a.id);
+      ctx.save();
+      ctx.globalAlpha = unlocked ? 1 : 0.4;
+      ctx.fillStyle = unlocked ? 'rgba(34,195,182,0.12)' : 'rgba(28,26,23,0.05)';
+      roundRect(center.x-listW/2, y, listW, rowH*0.82, 10); ctx.fill();
+      ctx.strokeStyle = unlocked ? COL_TEAL : 'rgba(28,26,23,0.25)';
+      ctx.lineWidth = 1.5;
+      roundRect(center.x-listW/2, y, listW, rowH*0.82, 10); ctx.stroke();
+
+      ctx.beginPath(); ctx.arc(center.x-listW/2+rowH*0.28, y+rowH*0.41, rowH*0.18, 0, TAU);
+      ctx.fillStyle = unlocked ? COL_GOLD : 'rgba(28,26,23,0.3)';
+      ctx.fill();
+
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = COL_INK;
+      ctx.font = `600 ${Math.round(rowH*0.24)}px Georgia, serif`;
+      ctx.fillText(a.name, center.x-listW/2+rowH*0.55, y+rowH*0.28);
+      ctx.font = `400 ${Math.round(rowH*0.18)}px Georgia, serif`;
+      ctx.fillStyle = 'rgba(28,26,23,0.65)';
+      ctx.fillText(a.desc, center.x-listW/2+rowH*0.55, y+rowH*0.58);
+      ctx.restore();
+      y += rowH;
+    }
+
+    const bw = Math.min(240, W*0.55), bh = Math.max(42, H*0.058);
+    drawInkButton(center.x, Math.min(y+20, H*0.94), bw, bh, 'Geri / Back', 'back');
+  }
+
+  function drawHowTo(){
+    ctx.textAlign = 'center';
+    ctx.fillStyle = COL_INK;
+    ctx.font = `700 ${Math.round(Math.min(W,H)*0.055)}px Georgia, serif`;
+    ctx.fillText('Nasıl Oynanır / How to Play', center.x, H*0.12);
+
+    const lines = [
+      'Orb dış halkada otomatik döner.',
+      'The orb spins automatically on the outer ring.', '',
+      'Basılı tut → iç halkaya dal. Bırak → dışa savrul.',
+      'Hold to dive inward, release to swing back out.', '',
+      'Kırmızı mühürleri topla: puan + çarpan kazan.',
+      'Collect red seals for score and multiplier.', '',
+      'Halkalar arası mühürler riskli ama daha değerli.',
+      'Seals between rings are riskier but worth more.', '',
+      'Siyah mürekkep lekelerine DOKUNMA — oyunu bitirir!',
+      'Avoid black ink splats — one hit ends the run!', '',
+      'Renkli güçlendirmeler topla: Kalkan(S), Mıknatıs(M), ×2 Puan.',
+      'Grab power-ups: Shield(S), Magnet(M), ×2 Score.'
+    ];
+    ctx.font = `400 ${Math.round(Math.min(W,H)*0.026)}px Georgia, serif`;
+    ctx.fillStyle = 'rgba(28,26,23,0.8)';
+    let y = H*0.20;
+    const lh = Math.min(W,H)*0.042;
+    for(const l of lines){ ctx.fillText(l, center.x, y); y += lh; }
+
+    const bw = Math.min(260, W*0.6), bh = Math.max(44, H*0.06);
+    drawInkButton(center.x, Math.min(y+30, H*0.93), bw, bh, 'Geri / Back', 'back');
+  }
+
+  function drawGameOver(){
+    ctx.fillStyle = 'rgba(243,237,225,0.90)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = COL_INK;
+    ctx.font = `700 ${Math.round(Math.min(W,H)*0.06)}px Georgia, serif`;
+    ctx.fillText('Oyun Bitti / Game Over', center.x, H*0.20);
+
+    ctx.font = `600 ${Math.round(Math.min(W,H)*0.09)}px Georgia, serif`;
+    ctx.fillStyle = COL_TEAL_DARK;
+    ctx.fillText(Math.floor(score).toString(), center.x, H*0.31);
+
+    ctx.font = `400 ${Math.round(Math.min(W,H)*0.026)}px Georgia, serif`;
+    ctx.fillStyle = 'rgba(28,26,23,0.7)';
+    ctx.fillText('En Yüksek Skor / Best: ' + Math.floor(highScore), center.x, H*0.41);
+
+    if(!newRecord && highScore - score > 0 && highScore - score <= 60){
+      ctx.font = `italic 500 ${Math.round(Math.min(W,H)*0.024)}px Georgia, serif`;
+      ctx.fillStyle = COL_RED;
+      ctx.fillText('Rekoruna sadece ' + Math.ceil(highScore-score) + ' puan kaldı! / So close!', center.x, H*0.455);
+    }
+
+    if(newRecord){
+      ctx.save();
+      ctx.translate(center.x, H*0.47);
+      ctx.rotate(-0.08);
+      ctx.strokeStyle = COL_RED; ctx.lineWidth = 3;
+      roundRect(-110, -18, 220, 36, 8); ctx.stroke();
+      ctx.fillStyle = COL_RED;
+      ctx.font = `700 ${Math.round(Math.min(W,H)*0.022)}px Georgia, serif`;
+      ctx.fillText('YENİ REKOR / NEW RECORD', 0, 2);
+      ctx.restore();
+    }
+
+    const bw = Math.min(280, W*0.65), bh = Math.max(46, H*0.062);
+    drawInkButton(center.x, H*0.60, bw, bh, 'Tekrar Oyna / Restart', 'restart');
+    drawInkButton(center.x, H*0.60+bh*1.3, bw, bh, 'Ana Menü / Menu', 'menu');
+    drawInkButton(center.x, H*0.60+bh*2.6, bw*0.7, bh*0.85, 'Paylaş / Share', 'share');
+
+    ctx.font = `italic 400 ${Math.round(Math.min(W,H)*0.02)}px Georgia, serif`;
+    ctx.fillStyle = 'rgba(28,26,23,0.5)';
+    ctx.fillText('Tekrar denemek için herhangi bir yere dokun / Tap anywhere to retry', center.x, Math.min(H*0.60+bh*3.55, H*0.97));
+  }
+
+  function drawToast(){
+    if(toastTimer > 0){
+      ctx.save();
+      ctx.globalAlpha = clamp(toastTimer/1.6, 0, 1);
+      ctx.font = `500 ${Math.round(Math.min(W,H)*0.024)}px Georgia, serif`;
+      ctx.textAlign = 'center';
+      const tw = ctx.measureText(toastText).width + 40;
+      ctx.fillStyle = 'rgba(28,26,23,0.85)';
+      roundRect(center.x - tw/2, H*0.85, tw, 40, 10);
+      ctx.fill();
+      ctx.fillStyle = COL_PAPER;
+      ctx.fillText(toastText, center.x, H*0.85+26);
+      ctx.restore();
+    }
+  }
+
+  function draw(){
+    ctx.save();
+    if(shake > 0){
+      ctx.translate((Math.random()*2-1)*shake*10, (Math.random()*2-1)*shake*10);
+    }
+    drawBackground();
+    uiButtons = [];
+    if(state === 'MENU') drawMenu();
+    else if(state === 'HOWTO') drawHowTo();
+    else if(state === 'ACHIEVEMENTS') drawAchievements();
+    else {
+      drawWorld();
+      drawDangerVignette();
+      drawHUD();
+      if(state === 'GAMEOVER') drawGameOver();
+    }
+    drawSoundToggle();
+    drawAchievementToast();
+    drawToast();
+    ctx.restore();
+  }
+
+  /* ---------- main loop ---------- */
+  function frame(ts){
+    if(!lastTime) lastTime = ts;
+    let dt = (ts - lastTime) / 1000;
+    lastTime = ts;
+    dt = Math.min(dt, 0.05);
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  /* ---------- boot ---------- */
+  buildRingJitter();
+  loadAchievements();
+  loadStreak();
+  resize();
+  requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
